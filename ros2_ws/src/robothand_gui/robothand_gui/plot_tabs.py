@@ -26,7 +26,7 @@ def _make_canvas(nrows=1, height_ratios=None):
 
 
 class JointPlotTab(QWidget):
-    """Plot of the five actuated joints over time + table of all joints."""
+    """Plot of the ten actuated joints over time + table of all joints."""
 
     def __init__(self, node, parent=None):
         super().__init__(parent)
@@ -34,13 +34,17 @@ class JointPlotTab(QWidget):
         layout = QHBoxLayout(self)
 
         self.fig, self.canvas, (self.ax,) = _make_canvas()
-        self.lines = [self.ax.plot([], [], color=COLORS[i], label=f)[0]
+        # same order as GuiNode.joint_history: base joints, then distal joints
+        self.lines = [self.ax.plot([], [], color=COLORS[i], label=f'{f} base')[0]
                       for i, f in enumerate(FINGERS)]
+        self.lines += [self.ax.plot([], [], color=COLORS[i], linestyle='--',
+                                    label=f'{f} middle/tip')[0]
+                       for i, f in enumerate(FINGERS)]
         self.ax.set_xlabel('time [s]')
-        self.ax.set_ylabel('MCP joint angle [deg]')
+        self.ax.set_ylabel('joint angle [deg]  (solid: MCP, dashed: PIP / thumb IP)')
         self.ax.set_ylim(-5, 95)
         self.ax.grid(True, alpha=0.3)
-        self.ax.legend(loc='upper left', fontsize='small')
+        self.ax.legend(loc='upper left', fontsize='x-small', ncol=2)
         layout.addWidget(self.canvas, 3)
 
         self.table = QTableWidget(0, 2)
@@ -54,7 +58,7 @@ class JointPlotTab(QWidget):
         t, v = self.node.joint_series()
         if len(t):
             tr = t - self.node.now()
-            for i, line in enumerate(self.lines):
+            for i, line in enumerate(self.lines[:v.shape[1]]):
                 line.set_data(tr, np.degrees(v[:, i]))
             self.ax.set_xlim(min(tr[0], -1.0), 0.0)
         self.canvas.draw_idle()

@@ -6,7 +6,7 @@
 
 Nodes:
   robot_state_publisher   URDF -> TF          (robothand_description)
-  robothand_interface     ROS <-> Arduino/ESP32 (robothand_interface)
+  robothand_interface     ROS <-> Arduino Mega (robothand_interface)
   robothand_gui           control / plots / DH (robothand_gui)      [gui:=true]
   rviz2                   3D view              (robothand_description) [rviz:=true]
 """

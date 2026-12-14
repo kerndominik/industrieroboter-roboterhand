@@ -19,7 +19,7 @@ setup(
     zip_safe=True,
     maintainer='Robothand Team',
     maintainer_email='robothand@todo.todo',
-    description='ROS 2 hardware interface of the robot hand (Arduino Mega / ESP32 over USB serial)',
+    description='ROS 2 hardware interface of the robot hand (Arduino Mega 2560 over USB serial)',
     license='MIT',
     tests_require=['pytest'],
     entry_points={

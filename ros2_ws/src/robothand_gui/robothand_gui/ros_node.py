@@ -19,6 +19,9 @@ from std_srvs.srv import SetBool, Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 
 FINGERS = ['thumb', 'index', 'middle', 'ring', 'little']
+# joints moved by the base servos and by the all-joints servos (per finger)
+BASE_JOINTS = [f + '_mcp_joint' for f in FINGERS]
+DISTAL_JOINTS = ['thumb_ip_joint'] + [f + '_pip_joint' for f in FINGERS[1:]]
 
 
 class History:
@@ -85,7 +88,7 @@ class GuiNode(Node):
                 self.joint_positions[name] = pos
             self.joint_stamp = t
             self.joint_history.append(
-                t, [self.joint_positions.get(f + '_mcp_joint', 0.0) for f in FINGERS])
+                t, [self.joint_positions.get(j, 0.0) for j in BASE_JOINTS + DISTAL_JOINTS])
 
     def _on_state(self, msg: HandState) -> None:
         with self.lock:
@@ -128,8 +131,12 @@ class GuiNode(Node):
         return np.array([tr.x, tr.y, tr.z])
 
     # ---------------------------------------------------------- commands
-    def send_closures(self, closures: Sequence[float]) -> None:
-        self.closure_pub.publish(Float64MultiArray(data=[float(c) for c in closures]))
+    def send_closures(self, base: Sequence[float], distal: Sequence[float]) -> None:
+        """Closures 0..1 per finger: base joint and distal joints."""
+        data = []
+        for b, d in zip(base, distal):
+            data += [float(b), float(d)]
+        self.closure_pub.publish(Float64MultiArray(data=data))
 
     def send_joints(self, names: List[str], positions: List[float]) -> None:
         msg = JointState()

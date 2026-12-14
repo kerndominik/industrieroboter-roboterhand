@@ -3,9 +3,12 @@
 Line based ASCII protocol, 115200 baud, every line terminated with '\\n'.
 See embedded_software/*/<sketch>.ino for the firmware side.
 
+Servo order: finger f = i // 2 (thumb, index, middle, ring, little),
+even i = base joint servo, odd i = all-joints servo.
+
 PC -> board::
 
-    S <a0> .. <a4>     target angles of all servos [deg]
+    S <a0> .. <a9>     target angles of all servos [deg]
     P <i> <a>          target angle of servo i [deg]
     E <0|1>            disable / enable servos
     V <deg_per_s>      max. servo speed (0 = no ramp)
@@ -18,7 +21,7 @@ PC -> board::
 board -> PC::
 
     I ROBOTHAND <board> <fw> <n_servos> <n_gauges> <sg_source>
-    A <t_ms> <enabled> <c0> .. <c4>
+    A <t_ms> <enabled> <c0> .. <c9>
     G <t_ms> <g0> .. <gN>
     OK <cmd>
     ERR <message>
@@ -29,7 +32,12 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Union
 
 FINGERS = ('thumb', 'index', 'middle', 'ring', 'little')
-NUM_SERVOS = len(FINGERS)
+NUM_SERVOS = 2 * len(FINGERS)   # base + all-joints servo per finger
+
+# Calibration of the assembled hand (= SERVO_OPEN_DEG / SERVO_CLOSED_DEG in
+# embedded_software/arduino_mega_2560/config.h), servo order as above.
+DEFAULT_SERVO_OPEN_DEG = (135.0, 75.0, 115.0, 0.0, 115.0, 0.0, 115.0, 0.0, 125.0, 0.0)
+DEFAULT_SERVO_CLOSED_DEG = (50.0, 179.0, 70.0, 179.0, 70.0, 179.0, 70.0, 179.0, 70.0, 179.0)
 
 
 @dataclass
@@ -79,7 +87,7 @@ Message = Union[InfoMessage, ServoStatus, GaugeStatus, Ack, ErrorMessage, LogMes
 def parse_line(line: str) -> Optional[Message]:
     """Parse one line received from the board.
 
-    Returns None for empty or malformed lines (e.g. boot garbage of the ESP32).
+    Returns None for empty or malformed lines (e.g. garbage after a board reset).
     """
     line = line.strip()
     if not line:

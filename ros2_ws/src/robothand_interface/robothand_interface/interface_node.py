@@ -1,16 +1,24 @@
 """ROS 2 hardware interface of the robot hand.
 
-Bridges ROS 2 topics/services and the microcontroller (Arduino Mega 2560 or
-ESP32) that drives the five finger servos and reads the strain gauges.
+Bridges ROS 2 topics/services and the microcontroller (Arduino Mega 2560) that
+drives the ten finger servos and reads the strain gauges.
+
+Every finger has two servos: the base servo bends the base joint (MCP), the
+all-joints servo bends the middle and tip joint; its tendon also runs over the
+base joint, so it follows the base servo (see hand_model.py). Per finger there
+are two closures, 0 = stretched, 1 = fully bent: base and distal.
 
 Subscribed topics
-  robothand/joint_command    sensor_msgs/JointState      target joint angles [rad]
-                             (actuated *_mcp_joint and passive joints, partial
-                             messages allowed)
-  robothand/closure_command  std_msgs/Float64MultiArray  5 x closure 0..1
-                             (thumb, index, middle, ring, little; NaN = keep)
-  robothand/servo_command    std_msgs/Float64MultiArray  5 x raw servo angle [deg]
-                             (for calibration; NaN = keep)
+  robothand/closure_command  std_msgs/Float64MultiArray  closures 0..1, NaN = keep
+                             5 values:  whole finger (base = distal) for
+                                        thumb, index, middle, ring, little
+                             10 values: base, distal of thumb, base, distal of index, ...
+  robothand/joint_command    sensor_msgs/JointState      target joint angles [rad] of the
+                             base joints (*_mcp_joint), distal joints (*_pip_joint,
+                             thumb_ip_joint) and passive joints; partial messages allowed
+  robothand/servo_command    std_msgs/Float64MultiArray  10 x raw servo angle [deg]
+                             (for calibration; NaN = keep). The firmware still
+                             applies its limits and the tendon coupling.
   robot_description          std_msgs/String             URDF (for mimic joints)
 
 Published topics
@@ -20,7 +28,7 @@ Published topics
 
 Services
   robothand/enable           std_srvs/SetBool   attach (true) / detach (false) servos
-  robothand/home             std_srvs/Trigger   open all fingers (closure 0)
+  robothand/home             std_srvs/Trigger   open all fingers
   robothand/tare             std_srvs/Trigger   zero the strain gauges
 """
 
@@ -57,12 +65,22 @@ class RobotHandInterface(Node):
                       'Serial port or pyserial URL (e.g. socket://localhost:5555)')
         self.baudrate = p('baudrate', 115200, 'Serial baud rate')
         self.simulate = p('simulate', False, 'Use the emulated microcontroller')
-        self.actuated_joints = p('actuated_joints', [f + '_mcp_joint' for f in FINGERS],
-                                 'URDF joints driven by servo 0..4 (thumb..little)')
-        servo_open = p('servo_open_deg', [10.0] * 5, 'Servo angle of the open finger [deg]')
-        servo_closed = p('servo_closed_deg', [170.0] * 5, 'Servo angle of the closed finger [deg]')
-        joint_closed = p('joint_closed_rad', [1.5708, 1.4835, 1.4835, 1.4835, 1.4835],
-                         'Angle of the actuated joint when the finger is closed [rad]')
+        servo_open = p('servo_open_deg', list(protocol.DEFAULT_SERVO_OPEN_DEG),
+                       'Servo angle of the stretched finger [deg], order: '
+                       'thumb base, thumb all-joints, index base, ...')
+        servo_closed = p('servo_closed_deg', list(protocol.DEFAULT_SERVO_CLOSED_DEG),
+                         'Servo angle of the fully bent finger [deg]')
+        flex_per_base = p('flex_per_base', [1.0] * 5,
+                          'All-joints servo degrees per degree of the base servo')
+        base_joints = p('base_joints', [f + '_mcp_joint' for f in FINGERS],
+                        'URDF joints bent by the base servos')
+        distal_joints = p('distal_joints', ['thumb_ip_joint'] + [f + '_pip_joint'
+                                                                for f in FINGERS[1:]],
+                          'URDF joints bent by the all-joints servos')
+        base_closed = p('base_joint_closed_rad', [1.5708, 1.4835, 1.4835, 1.4835, 1.4835],
+                        'Base joint angle of the fully bent finger [rad]')
+        distal_closed = p('distal_joint_closed_rad', [1.5708, 1.4835, 1.4835, 1.4835, 1.4835],
+                          'Distal joint angle of the fully bent finger [rad]')
         passive_names = p('passive_joints', ['thumb_rotation_joint'],
                           'Joints without servo (set manually / via joint_command)')
         passive_pos = p('passive_joint_positions', [0.2863], 'Initial passive joint angles [rad]')
@@ -78,15 +96,15 @@ class RobotHandInterface(Node):
                                      'Detach the servos (limp) when the node stops')
         self.reconnect_s = p('reconnect_period_s', 2.0, 'Retry period if the port is not available')
 
-        self.actuators = ActuatorMap(self.actuated_joints, servo_open, servo_closed, joint_closed)
+        self.actuators = ActuatorMap(FINGERS, servo_open, servo_closed, flex_per_base,
+                                     base_joints, distal_joints, base_closed, distal_closed)
         if len(passive_names) != len(passive_pos):
             raise ValueError('passive_joints and passive_joint_positions differ in length')
         self.passive = dict(zip(passive_names, passive_pos))
         self.joint_model = JointModel()
 
         # ---------------- state ----------------
-        n = len(self.actuators)
-        self.servo_target: List[float] = [self.actuators.closure_to_servo(i, 0.0) for i in range(n)]
+        self.servo_target: List[float] = self.actuators.open_servos()
         self.servo_current: Optional[List[float]] = None
         self.servos_enabled = False
         self.commanded = False          # a target was received at least once
@@ -104,7 +122,8 @@ class RobotHandInterface(Node):
         if self.simulate:
             self.link = EmulatedMcu(telemetry_hz=self.telemetry_hz,
                                     max_speed_deg_s=self.max_speed,
-                                    servo_open_deg=servo_open, servo_closed_deg=servo_closed)
+                                    servo_open_deg=servo_open, servo_closed_deg=servo_closed,
+                                    flex_per_base=min(flex_per_base))
         else:
             self.link = SerialLink(self.port, self.baudrate)
 
@@ -161,10 +180,20 @@ class RobotHandInterface(Node):
         self.opened_at = 0.0
         self.servo_current = None
 
-    def _set_target(self, i: int, servo_deg: float) -> None:
+    def _set_servo(self, i: int, servo_deg: float) -> None:
         self.servo_target[i] = servo_deg
         self.commanded = True
         self.command_dirty = True
+
+    def _set_finger(self, f: int, base: Optional[float] = None,
+                    distal: Optional[float] = None) -> None:
+        """Change the closures of finger f (None = keep the current target)."""
+        act = self.actuators.actuation[f]
+        b, d = act.to_closures(self.servo_target[2 * f], self.servo_target[2 * f + 1])
+        s_base, s_flex = act.to_servos(b if base is None else base,
+                                       d if distal is None else distal)
+        self._set_servo(2 * f, s_base)
+        self._set_servo(2 * f + 1, s_flex)
 
     # ----------------------------------------------------------- main loop
     def _poll(self) -> None:
@@ -227,7 +256,7 @@ class RobotHandInterface(Node):
                 # ask for the info, the answer (re-)applies the settings
                 self.last_info_request = now
                 self._send(protocol.cmd_info())
-            if len(msg.angles_deg) == len(self.actuators):
+            if len(msg.angles_deg) == self.actuators.n_servos:
                 self.servo_current = msg.angles_deg
                 if not self.commanded:
                     self.servo_target = list(msg.angles_deg)
@@ -244,9 +273,10 @@ class RobotHandInterface(Node):
         self.connected = True
         self.get_logger().info(f'connected to {self.firmware} ({info.n_servos} servos, '
                                f'{info.n_gauges} gauges, source {info.gauge_source})')
-        if info.n_servos != len(self.actuators):
+        if info.n_servos != self.actuators.n_servos:
             self.get_logger().error(f'firmware has {info.n_servos} servos, '
-                                    f'expected {len(self.actuators)}')
+                                    f'expected {self.actuators.n_servos} - flash '
+                                    'embedded_software/arduino_mega_2560')
         # (re-)apply settings - the board may just have been reset
         self._send(protocol.cmd_speed(self.max_speed))
         self._send(protocol.cmd_rate(self.telemetry_hz))
@@ -260,10 +290,13 @@ class RobotHandInterface(Node):
         except Exception as exc:  # noqa: BLE001 - malformed URDF must not kill the node
             self.get_logger().error(f'cannot parse robot_description: {exc}')
             return
-        missing = [j for j in list(self.actuated_joints) + list(self.passive)
-                   if j not in self.joint_model]
+        actuated = self.actuators.base_joints + self.actuators.distal_joints
+        missing = [j for j in actuated + list(self.passive) if j not in self.joint_model]
         if missing:
             self.get_logger().error(f'joints not found in the URDF: {missing}')
+        coupled = [j for j in actuated if self.joint_model.is_mimic(j)]
+        if coupled:
+            self.get_logger().error(f'actuated joints are <mimic> joints in the URDF: {coupled}')
         self.get_logger().info(f'robot_description received ({len(self.joint_model.order)} joints)')
 
     def _on_joint_command(self, msg: JointState) -> None:
@@ -273,10 +306,14 @@ class RobotHandInterface(Node):
         for name, q in zip(msg.name, msg.position):
             if math.isnan(q):
                 continue
-            i = self.actuators.index(name)
-            if i is not None:
-                closure = self.actuators.joint_to_closure(i, q)
-                self._set_target(i, self.actuators.closure_to_servo(i, closure))
+            hit = self.actuators.joint_index(name)
+            if hit is not None:
+                f, kind = hit
+                c = self.actuators.joint_to_closure(f, kind, q)
+                if kind == 'base':
+                    self._set_finger(f, base=c)
+                else:
+                    self._set_finger(f, distal=c)
             elif name in self.passive:
                 self.passive[name] = self.joint_model.clamp(name, q)
             elif self.joint_model.is_mimic(name):
@@ -286,20 +323,26 @@ class RobotHandInterface(Node):
                 self._warn_once('unknown:' + name, f'joint_command: unknown joint {name}')
 
     def _on_closure_command(self, msg: Float64MultiArray) -> None:
-        if len(msg.data) != len(self.actuators):
-            self.get_logger().warn(f'closure_command needs {len(self.actuators)} values')
+        n = self.actuators.n_fingers
+        data = list(msg.data)
+        if len(data) == n:
+            pairs = [(c, c) for c in data]
+        elif len(data) == 2 * n:
+            pairs = [(data[2 * f], data[2 * f + 1]) for f in range(n)]
+        else:
+            self.get_logger().warn(f'closure_command needs {n} values (whole fingers) or '
+                                   f'{2 * n} values (base, distal per finger)')
             return
-        for i, c in enumerate(msg.data):
-            if not math.isnan(c):
-                self._set_target(i, self.actuators.closure_to_servo(i, c))
+        for f, (b, d) in enumerate(pairs):
+            self._set_finger(f, None if math.isnan(b) else b, None if math.isnan(d) else d)
 
     def _on_servo_command(self, msg: Float64MultiArray) -> None:
-        if len(msg.data) != len(self.actuators):
-            self.get_logger().warn(f'servo_command needs {len(self.actuators)} values')
+        if len(msg.data) != self.actuators.n_servos:
+            self.get_logger().warn(f'servo_command needs {self.actuators.n_servos} values')
             return
         for i, deg in enumerate(msg.data):
             if not math.isnan(deg):
-                self._set_target(i, float(deg))
+                self._set_servo(i, float(deg))
 
     def _srv_enable(self, request, response):
         # Disabling is remembered even without connection: no targets are sent
@@ -315,8 +358,8 @@ class RobotHandInterface(Node):
         return response
 
     def _srv_home(self, request, response):
-        for i in range(len(self.actuators)):
-            self._set_target(i, self.actuators.closure_to_servo(i, 0.0))
+        for i, deg in enumerate(self.actuators.open_servos()):
+            self._set_servo(i, deg)
         response.success = True
         response.message = 'opening all fingers'
         return response
@@ -339,15 +382,11 @@ class RobotHandInterface(Node):
         return SetParametersResult(successful=True)
 
     # ----------------------------------------------------------- publishing
-    def _closures(self) -> List[float]:
-        servo = self.servo_current if self.servo_current is not None else self.servo_target
-        return [self.actuators.servo_to_closure(i, s) for i, s in enumerate(servo)]
-
     def _publish_state(self) -> None:
         stamp = self.get_clock().now().to_msg()
-        closures = self._closures()
-        values = {name: self.actuators.closure_to_joint(i, c)
-                  for i, (name, c) in enumerate(zip(self.actuated_joints, closures))}
+        servo = self.servo_current if self.servo_current is not None else self.servo_target
+        base, distal = self.actuators.to_closures(servo)
+        values = self.actuators.joint_values(base, distal)
         values.update(self.passive)
         names, positions = self.joint_model.expand(values)
 
@@ -362,10 +401,12 @@ class RobotHandInterface(Node):
         st.connected = self.connected
         st.servos_enabled = self.servos_enabled
         st.firmware = self.firmware
-        st.fingers = FINGERS[:len(self.actuators)]
+        st.fingers = list(self.actuators.fingers)
+        st.servos = self.actuators.servo_names
         st.servo_angles_deg = [float(v) for v in (self.servo_current or [])]
         st.servo_targets_deg = [float(v) for v in self.servo_target]
-        st.closure = [float(c) for c in closures]
+        st.base_closure = [float(c) for c in base]
+        st.distal_closure = [float(c) for c in distal]
         self.state_pub.publish(st)
 
     def _publish_gauges(self, msg: protocol.GaugeStatus) -> None:

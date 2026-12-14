@@ -1,31 +1,35 @@
 // =============================================================================
 //  Robot hand firmware - Arduino Mega 2560
 // =============================================================================
-//  Drives 5 finger servos and (optionally) reads strain gauges. The PC side
-//  (ROS 2 package "robothand_interface") talks to this sketch over USB serial
-//  with a simple line based ASCII protocol (115200 baud, '\n' terminated):
+//  Drives 10 finger servos (two per finger) and (optionally) reads strain
+//  gauges. The PC side (ROS 2 package "robothand_interface") talks to this
+//  sketch over USB serial with a simple line based ASCII protocol
+//  (115200 baud, '\n' terminated):
 //
 //  PC -> board
-//    S <a0> <a1> <a2> <a3> <a4>   set target angles of all servos [deg]
-//    P <i> <a>                    set target angle of servo i [deg]
-//    E <0|1>                      disable (detach, limp) / enable servos
-//    V <deg_per_s>                max. servo speed, 0 = no ramping
-//    R <hz>                       telemetry rate, 0 = off
-//    H                            move all servos to the home position
-//    T                            tare strain gauges (current value = zero)
-//    Q                            send one telemetry frame now
-//    I                            print board info
+//    S <a0> .. <a9>     set target angles of all servos [deg]
+//    P <i> <a>          set target angle of servo i [deg]
+//    E <0|1>            disable (detach, limp) / enable servos
+//    V <deg_per_s>      max. servo speed, 0 = no ramping
+//    R <hz>             telemetry rate, 0 = off
+//    H                  move all servos to the home position (hand open)
+//    T                  tare strain gauges (current value = zero)
+//    Q                  send one telemetry frame now
+//    I                  print board info
 //
 //  board -> PC
 //    I ROBOTHAND <board> <fw> <n_servos> <n_gauges> <sg_source>
-//    A <t_ms> <enabled> <c0> .. <c4>      current (ramped) servo angles [deg]
+//    A <t_ms> <enabled> <c0> .. <c9>      current (ramped) servo angles [deg]
 //    G <t_ms> <g0> .. <gN>                strain gauge values (raw, tared)
 //    OK <cmd>                             command accepted (not sent for S/P)
 //    ERR <message>                        command rejected
 //    # <text>                             log / debug message
 //
-//  Finger order: 0 thumb, 1 index, 2 middle, 3 ring, 4 little.
-//  Hardware settings (pins, pulse widths, limits) are in config.h.
+//  Servo order: finger = i / 2 (0 thumb, 1 index, 2 middle, 3 ring, 4 little),
+//  even i = base joint servo, odd i = all-joints servo.
+//  Every target is clamped to the range between SERVO_OPEN_DEG and
+//  SERVO_CLOSED_DEG, and the all-joints servo is kept at least as far "closed"
+//  as its base servo (FLEX_PER_BASE), see config.h.
 // =============================================================================
 
 #include <Servo.h>
@@ -41,6 +45,8 @@ static Servo servos[NUM_SERVOS];
 static float targetDeg[NUM_SERVOS];
 static float currentDeg[NUM_SERVOS];
 static bool servosEnabled = false;
+static uint8_t servosAttached = 0;   // servos 0..servosAttached-1 are attached
+static unsigned long lastAttachMs = 0;
 static float maxSpeedDegS = DEFAULT_MAX_SPEED_DEG_S;
 static uint16_t telemetryPeriodMs = 0;
 
@@ -62,9 +68,29 @@ static bool rxOverflow = false;
 //  Servo helpers
 // ----------------------------------------------------------------------------
 static float clampServoDeg(uint8_t i, float deg) {
-  if (deg < SERVO_LIMIT_MIN_DEG[i]) return SERVO_LIMIT_MIN_DEG[i];
-  if (deg > SERVO_LIMIT_MAX_DEG[i]) return SERVO_LIMIT_MAX_DEG[i];
+  float lo = min(SERVO_OPEN_DEG[i], SERVO_CLOSED_DEG[i]);
+  float hi = max(SERVO_OPEN_DEG[i], SERVO_CLOSED_DEG[i]);
+  if (deg < lo) return lo;
+  if (deg > hi) return hi;
   return deg;
+}
+
+// +1 if the servo angle increases when the finger closes, else -1
+static float closeDir(uint8_t i) {
+  return (SERVO_CLOSED_DEG[i] >= SERVO_OPEN_DEG[i]) ? 1.0f : -1.0f;
+}
+
+// Tendon coupling: the all-joints servo (odd index) must have turned at least
+// FLEX_PER_BASE times as far from "open" as the base servo (even index) of the
+// same finger. Raises the all-joints angle in deg[] where necessary.
+static void enforceCoupling(float* deg) {
+  for (uint8_t f = 0; f < NUM_FINGERS; f++) {
+    uint8_t b = 2 * f, a = 2 * f + 1;
+    float baseTravel = (deg[b] - SERVO_OPEN_DEG[b]) * closeDir(b);
+    if (baseTravel < 0.0f) baseTravel = 0.0f;
+    float minFlex = SERVO_OPEN_DEG[a] + closeDir(a) * FLEX_PER_BASE * baseTravel;
+    if ((deg[a] - minFlex) * closeDir(a) < 0.0f) deg[a] = clampServoDeg(a, minFlex);
+  }
 }
 
 static void writeServo(uint8_t i, float deg) {
@@ -72,20 +98,26 @@ static void writeServo(uint8_t i, float deg) {
   servos[i].writeMicroseconds((int)(us + 0.5f));
 }
 
+// The servos are attached one after the other in loop() (see attachNextServo).
 static void enableServos() {
-  if (servosEnabled) return;
-  for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    writeServo(i, currentDeg[i]);  // set pulse before the first output edge
-    servos[i].attach(SERVO_PINS[i], SERVO_MIN_US[i], SERVO_MAX_US[i]);
-    writeServo(i, currentDeg[i]);
-  }
   servosEnabled = true;
 }
 
 static void disableServos() {
-  if (!servosEnabled) return;
   for (uint8_t i = 0; i < NUM_SERVOS; i++) servos[i].detach();
   servosEnabled = false;
+  servosAttached = 0;
+}
+
+static void attachNextServo(unsigned long now) {
+  if (!servosEnabled || servosAttached >= NUM_SERVOS) return;
+  if (servosAttached > 0 && now - lastAttachMs < ATTACH_STAGGER_MS) return;
+  uint8_t i = servosAttached;
+  writeServo(i, currentDeg[i]);  // set pulse before the first output edge
+  servos[i].attach(SERVO_PINS[i], SERVO_MIN_US[i], SERVO_MAX_US[i]);
+  writeServo(i, currentDeg[i]);
+  servosAttached++;
+  lastAttachMs = now;
 }
 
 // Moves currentDeg towards targetDeg with the configured max. speed.
@@ -98,8 +130,14 @@ static void updateServos(float dtS) {
     } else {
       currentDeg[i] += (err > 0.0f) ? maxStep : -maxStep;
     }
-    if (servosEnabled) writeServo(i, currentDeg[i]);
   }
+  enforceCoupling(currentDeg);  // also while both servos of a finger are moving
+  for (uint8_t i = 0; i < servosAttached; i++) writeServo(i, currentDeg[i]);
+}
+
+static void setTargets() {
+  for (uint8_t i = 0; i < NUM_SERVOS; i++) targetDeg[i] = clampServoDeg(i, targetDeg[i]);
+  enforceCoupling(targetDeg);
 }
 
 // ----------------------------------------------------------------------------
@@ -255,14 +293,16 @@ static void handleCommand(char* line) {
   switch (cmd) {
     case 'S':
       if (n != NUM_SERVOS) { sendError(F("S needs one angle per servo")); return; }
-      for (uint8_t i = 0; i < NUM_SERVOS; i++) targetDeg[i] = clampServoDeg(i, v[i]);
+      for (uint8_t i = 0; i < NUM_SERVOS; i++) targetDeg[i] = v[i];
+      setTargets();
       enableServos();
       break;
     case 'P': {
       if (n != 2) { sendError(F("usage: P <index> <angle>")); return; }
       int i = (int)v[0];
       if (i < 0 || i >= NUM_SERVOS) { sendError(F("servo index")); return; }
-      targetDeg[i] = clampServoDeg(i, v[1]);
+      targetDeg[i] = v[1];
+      setTargets();
       enableServos();
       break;
     }
@@ -282,7 +322,8 @@ static void handleCommand(char* line) {
       sendOk(cmd);
       break;
     case 'H':
-      for (uint8_t i = 0; i < NUM_SERVOS; i++) targetDeg[i] = clampServoDeg(i, SERVO_HOME_DEG[i]);
+      for (uint8_t i = 0; i < NUM_SERVOS; i++) targetDeg[i] = SERVO_OPEN_DEG[i];
+      setTargets();
       enableServos();
       sendOk(cmd);
       break;
@@ -328,8 +369,10 @@ static void pollSerial() {
 // ----------------------------------------------------------------------------
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  // Start (and attach) at the open hand. The real servo position is unknown
+  // after power-up, so the servos may jump there when they are switched on.
   for (uint8_t i = 0; i < NUM_SERVOS; i++) {
-    currentDeg[i] = clampServoDeg(i, SERVO_HOME_DEG[i]);
+    currentDeg[i] = clampServoDeg(i, SERVO_OPEN_DEG[i]);
     targetDeg[i] = currentDeg[i];
   }
   telemetryPeriodMs = (DEFAULT_TELEMETRY_HZ > 0) ? (1000 / DEFAULT_TELEMETRY_HZ) : 0;
@@ -347,6 +390,7 @@ void loop() {
   pollSerial();
 
   unsigned long now = millis();
+  attachNextServo(now);
   if (now - lastControlMs >= CONTROL_PERIOD_MS) {
     float dt = (now - lastControlMs) * 0.001f;
     lastControlMs = now;

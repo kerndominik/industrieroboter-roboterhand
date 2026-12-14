@@ -12,7 +12,9 @@ XACRO_FILE = os.path.join(PKG_DIR, 'urdf', 'robothand.urdf.xacro')
 DH_FILE = os.path.join(PKG_DIR, 'config', 'dh_parameters.yaml')
 
 FINGERS = ['thumb', 'index', 'middle', 'ring', 'little']
-ACTUATED = [f + '_mcp_joint' for f in FINGERS]
+# base servos -> MCP joints, all-joints servos -> PIP joints (thumb: IP joint)
+ACTUATED = [f + '_mcp_joint' for f in FINGERS] + ['thumb_ip_joint'] + \
+    [f + '_pip_joint' for f in FINGERS[1:]]
 
 
 @pytest.fixture(scope='module')
@@ -35,11 +37,9 @@ def test_actuated_joints_are_not_mimic(robot):
         assert joints[name].mimic is None
 
 
-def test_mimic_joints_reference_finger_mcp(robot):
-    for joint in robot.joints:
-        if joint.mimic is not None:
-            finger = joint.name.split('_')[0]
-            assert joint.mimic.joint == finger + '_mcp_joint'
+def test_only_dip_joints_are_mimic_of_pip(robot):
+    mimic = {j.name: j.mimic.joint for j in robot.joints if j.mimic is not None}
+    assert mimic == {f + '_dip_joint': f + '_pip_joint' for f in FINGERS[1:]}
 
 
 def test_meshes_exist(robot):

@@ -43,8 +43,8 @@ class SerialLink:
             ser.baudrate = self.baudrate
             ser.timeout = 0
             ser.write_timeout = 0.5
-            # Keep DTR/RTS low: avoids holding an ESP32 in reset / boot mode.
-            # (Arduino Mega still resets once when the port is opened.)
+            # Keep DTR/RTS low (the Arduino Mega still resets once when the
+            # port is opened).
             if not self.port.startswith(('socket://', 'rfc2217://', 'loop://')):
                 ser.dtr = False
                 ser.rts = False
@@ -94,24 +94,27 @@ class SerialLink:
 class EmulatedMcu:
     """Software model of the robot hand firmware (for simulation and tests)."""
 
-    def __init__(self, n_servos: int = protocol.NUM_SERVOS, n_gauges: int = 5,
-                 home_deg: float = 10.0, limits_deg=(0.0, 180.0),
+    def __init__(self, n_gauges: int = 5,
                  telemetry_hz: float = 50.0, max_speed_deg_s: float = 180.0,
                  servo_open_deg: Optional[List[float]] = None,
                  servo_closed_deg: Optional[List[float]] = None,
+                 flex_per_base: float = 1.0,
                  clock=time.monotonic):
-        self.n_servos = n_servos
+        # like the firmware: servo 2f = base, 2f+1 = all-joints servo of finger f,
+        # limits = range between open and closed, home = open hand
+        self.servo_open = list(servo_open_deg or protocol.DEFAULT_SERVO_OPEN_DEG)
+        self.servo_closed = list(servo_closed_deg or protocol.DEFAULT_SERVO_CLOSED_DEG)
+        if len(self.servo_open) != len(self.servo_closed) or len(self.servo_open) % 2:
+            raise ValueError('need open/closed angles of a base and an all-joints servo per finger')
+        self.n_servos = len(self.servo_open)
         self.n_gauges = n_gauges
-        self.limits = limits_deg
-        self.home = [home_deg] * n_servos
+        self.flex_per_base = flex_per_base
+        self.home = list(self.servo_open)
         self.target = list(self.home)
         self.current = list(self.home)
         self.enabled = False
         self.max_speed = max_speed_deg_s
         self.telemetry_period = 1.0 / telemetry_hz if telemetry_hz > 0 else 0.0
-        # only used for the fake strain gauge signal (contact when closing)
-        self.servo_open = servo_open_deg or [10.0] * n_servos
-        self.servo_closed = servo_closed_deg or [170.0] * n_servos
         self.gauge_offset = [0.0] * n_gauges
         self._clock = clock
         self._t0 = clock()
@@ -157,10 +160,27 @@ class EmulatedMcu:
         return int((self._clock() - self._t0) * 1000)
 
     def _info(self) -> str:
-        return f'I ROBOTHAND EMULATED 1.0.0 {self.n_servos} {self.n_gauges} SIM'
+        return f'I ROBOTHAND EMULATED 2.0.0 {self.n_servos} {self.n_gauges} SIM'
 
-    def _clamp(self, deg: float) -> float:
-        return min(max(deg, self.limits[0]), self.limits[1])
+    def _clamp(self, i: int, deg: float) -> float:
+        lo, hi = sorted((self.servo_open[i], self.servo_closed[i]))
+        return min(max(deg, lo), hi)
+
+    def _dir(self, i: int) -> float:
+        return 1.0 if self.servo_closed[i] >= self.servo_open[i] else -1.0
+
+    def _enforce_coupling(self, deg: List[float]) -> None:
+        """All-joints servo at least flex_per_base x as far closed as the base servo."""
+        for f in range(self.n_servos // 2):
+            b, a = 2 * f, 2 * f + 1
+            base_travel = max(0.0, (deg[b] - self.servo_open[b]) * self._dir(b))
+            min_flex = self.servo_open[a] + self._dir(a) * self.flex_per_base * base_travel
+            if (deg[a] - min_flex) * self._dir(a) < 0.0:
+                deg[a] = self._clamp(a, min_flex)
+
+    def _set_targets(self, values: List[float]) -> None:
+        self.target = [self._clamp(i, v) for i, v in enumerate(values)]
+        self._enforce_coupling(self.target)
 
     def _update(self) -> None:
         now = self._clock()
@@ -173,15 +193,16 @@ class EmulatedMcu:
                 self.current[i] = self.target[i]
             else:
                 self.current[i] += math.copysign(step, err)
+        self._enforce_coupling(self.current)
 
     def _gauge_raw(self) -> List[float]:
         values = []
         for i in range(self.n_gauges):
             closure = 0.0
-            if i < self.n_servos:
-                span = self.servo_closed[i] - self.servo_open[i]
-                if span != 0:
-                    closure = (self.current[i] - self.servo_open[i]) / span
+            a = 2 * i + 1  # all-joints servo of finger i
+            if a < self.n_servos:
+                closure = (self.current[a] - self.servo_open[a]) / (
+                    self.servo_closed[a] - self.servo_open[a])
             # "object contact" above 60 % closure -> force rises
             contact = max(0.0, closure - 0.6) / 0.4
             raw = 50.0 + 900.0 * contact + random.gauss(0.0, 4.0)
@@ -210,13 +231,15 @@ class EmulatedMcu:
             if len(args) != self.n_servos:
                 self._out.append('ERR S needs one angle per servo')
                 return
-            self.target = [self._clamp(a) for a in args]
+            self._set_targets(args)
             self.enabled = True
         elif cmd == 'P':
             if len(args) != 2 or not 0 <= int(args[0]) < self.n_servos:
                 self._out.append('ERR servo index')
                 return
-            self.target[int(args[0])] = self._clamp(args[1])
+            target = list(self.target)
+            target[int(args[0])] = args[1]
+            self._set_targets(target)
             self.enabled = True
         elif cmd == 'E' and len(args) == 1:
             self.enabled = args[0] != 0
@@ -228,7 +251,7 @@ class EmulatedMcu:
             self.telemetry_period = 1.0 / args[0] if args[0] > 0 else 0.0
             self._out.append('OK R')
         elif cmd == 'H':
-            self.target = [self._clamp(a) for a in self.home]
+            self._set_targets(self.home)
             self.enabled = True
             self._out.append('OK H')
         elif cmd == 'T':
